@@ -1,0 +1,11 @@
+# Lint rules for the OpenAPI contract (npm run spec:lint).
+extends:
+  - recommended
+
+rules:
+  # The API under test only runs locally and in CI, so a localhost server URL is correct here.
+  no-server-example.com: off
+  # The 422 responses use oneOf over error shapes that the linter cannot tell apart, because it only
+  # compares const/enum values. They are mutually exclusive by their `details` shape
+  # (field-error map vs. state-machine object), which a JSON Schema validator checks at runtime.
+  no-illogical-composition-keywords: off

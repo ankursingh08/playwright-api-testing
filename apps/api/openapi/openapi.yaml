@@ -1,0 +1,1686 @@
+openapi: 3.1.0
+
+info:
+  title: E-commerce Orders API
+  version: 1.0.0
+  summary: Purpose-built system under test for the Playwright API testing portfolio project.
+  description: |
+    This document is the **contract** for the E-commerce Orders API. It describes the API exactly as
+    it is implemented today: every endpoint, field, status code and rule here comes from the code.
+    Tests are written against this document, not against the source.
+
+    ## Conventions
+
+    | Topic | Rule |
+    |---|---|
+    | Media type | Requests and responses are `application/json` unless stated otherwise. |
+    | Money | Every monetary field is an **integer number of cents** (e.g. `19999` = 199.99). There are no floats. |
+    | Timestamps | ISO 8601 date-time strings in UTC (e.g. `2026-11-24T08:30:00.000Z`). |
+    | Identifiers | Opaque strings with a type prefix: `user-…`, `prod-…`, `ord-…`, `pay_…`. Do not parse them. |
+    | Unknown request fields | Silently ignored (stripped before processing). |
+    | Unknown routes / methods | `404` with `error: NOT_FOUND`, `message: "Route not found"`. |
+    | Malformed JSON body | `400` with `error: BAD_REQUEST`. |
+    | ETags | `GET /products` and `GET /products/{id}` set their own strong `ETag` (see those operations). Every other JSON response carries a weak `ETag` (`W/"…"`) added by the framework (Express). A `GET` that sends a matching `If-None-Match` gets `304` with no body. |
+    | Security headers | Every response carries the standard Helmet security headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, and so on). |
+    | CORS | Any origin is allowed. `ETag`, `Idempotent-Replayed`, the `RateLimit-*` headers and `Retry-After` are exposed to browser clients. |
+
+    ## Error envelope
+
+    Every error response has the same shape:
+
+    ```json
+    { "error": "<ERROR_CODE>", "message": "<human readable>", "details": { } }
+    ```
+
+    `error` is a stable, machine-readable code; assert on it. `message` is for humans and may change.
+    `details` is present only for some errors, and its shape depends on the error. See the
+    `*Error` schemas under `components.schemas`.
+
+    | HTTP | `error` | Meaning |
+    |---|---|---|
+    | 400 | `BAD_REQUEST` | The request body is not valid JSON. |
+    | 401 | `UNAUTHORIZED` | Missing, malformed, expired, or wrong-type token; bad credentials. |
+    | 402 | `PAYMENT_FAILED` | The payment provider declined the charge. |
+    | 403 | `FORBIDDEN` | Authenticated, but the role is not allowed to do this. |
+    | 404 | `NOT_FOUND` | The resource does not exist **or is not visible to the caller**. |
+    | 409 | `CONFLICT` | The request conflicts with existing state (e.g. duplicate email). |
+    | 422 | `VALIDATION_ERROR` | The request is well-formed JSON but breaks a schema or business rule. |
+    | 422 | `INSUFFICIENT_STOCK` | Checkout requested more units than are in stock. |
+    | 429 | `RATE_LIMIT_EXCEEDED` | Too many requests in the current window. |
+    | 500 | `INTERNAL_SERVER_ERROR` | Unexpected failure, including shipping-provider outages. |
+
+    ## Authentication
+
+    Protected operations require `Authorization: Bearer <accessToken>`. Tokens are JWTs signed with HS256.
+
+    * **Access tokens** live 15 minutes (`JWT_ACCESS_TTL`). They are stateless: they stay valid until
+      they expire, even after `POST /auth/logout` or `POST /test/reset`.
+    * **Refresh tokens** live 7 days (`JWT_REFRESH_TTL`). They are tracked server-side, so logout and
+      reset invalidate them. A refresh token is **not** accepted as a bearer token.
+    * Roles: `customer` (default) and `admin`. Customers only ever see their own carts and orders.
+
+    ## Rate limiting
+
+    Limits are counted per client IP, in fixed windows of 15 minutes (`RATE_LIMIT_WINDOW_MS`).
+
+    | Scope | Limit | Env var |
+    |---|---|---|
+    | All routes (including `/health`) | 100 requests per window | `RATE_LIMIT_MAX` |
+    | `/auth/*` (counted separately, in addition to the global limit) | 10 requests per window | `AUTH_RATE_LIMIT_MAX` |
+
+    Every response carries `RateLimit-Policy`, `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`
+    (IETF draft-6 headers). A `429` also carries `Retry-After` (seconds). The rate-limit counters are
+    **not** cleared by `POST /test/reset`.
+
+    ## Order lifecycle
+
+    ```
+    (checkout) ──► paid ──► shipped ──► delivered
+                    │
+                    └──► cancelled
+    ```
+
+    | From | Allowed transitions | Who |
+    |---|---|---|
+    | `paid` | `shipped`, `cancelled` | `shipped`: admin. `cancelled`: owner or admin. |
+    | `shipped` | `delivered` | admin |
+    | `delivered` | none (terminal) | |
+    | `cancelled` | none (terminal) | |
+
+    ## Order money math
+
+    All values are integer cents. `round` is round-half-up.
+
+    ```
+    subtotal     = Σ (item.price × item.quantity)            # prices are snapshotted at checkout
+    discount     = round(subtotal × discountPercentage / 100) # 0 when no code is applied
+    tax          = round((subtotal − discount) × TAX_RATE)    # TAX_RATE defaults to 0.10
+    shippingRate = SHIPPING_FLAT_RATE_CENTS                   # defaults to 599
+    total        = subtotal − discount + tax + shippingRate
+    ```
+
+    ## Seed data
+
+    The API starts with this state, and `POST /test/reset` restores it. See that operation for details.
+  contact:
+    name: Ankur Singh
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: http://localhost:3100
+    description: Local (default `PORT=3100`)
+
+tags:
+  - name: Health
+    description: Liveness probe used for test orchestration.
+  - name: Auth
+    description: Registration, login, and the token lifecycle. Has a stricter rate limit (10 requests per 15 minutes).
+  - name: Products
+    description: Product catalog. Reads are public. Writes need the `admin` role.
+  - name: Cart
+    description: The caller's shopping cart. One cart per user. Adding to the cart does not reserve stock.
+  - name: Orders
+    description: Checkout (cart → order), order history, and the order state machine.
+  - name: Test
+    description: Test-only support endpoints. Not mounted when `NODE_ENV=production`.
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      security: []
+      summary: Liveness check
+      description: Returns `200` once the server accepts requests. Counts toward the global rate limit.
+      responses:
+        '200':
+          description: The server is up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ─── Auth ─────────────────────────────────────────────────────────────────────
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      security: []
+      summary: Register a new user
+      description: |
+        Creates a user and returns a token pair, so the caller is logged in straight away.
+
+        * Email matching is **case-sensitive** (`A@x.test` and `a@x.test` are different accounts).
+        * `role` may be set to `admin`. **This is a test-environment affordance.** A production API
+          must never let callers choose their own role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            examples:
+              customer:
+                summary: Customer (role defaults to customer)
+                value: { email: jane.doe@example.test, password: S3cure-pass }
+              admin:
+                summary: Admin (test environments only)
+                value: { email: ops@example.test, password: S3cure-pass, role: admin }
+      responses:
+        '201':
+          description: User created and logged in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokens'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: The email is already registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConflictError'
+              example: { error: CONFLICT, message: Email is already registered }
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      security: []
+      summary: Log in with email and password
+      description: |
+        An unknown email and a wrong password return the **same** `401` body, so the response does not
+        reveal which emails are registered.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example: { email: admin@store.test, password: Admin1234! }
+      responses:
+        '200':
+          description: Credentials accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokens'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnauthorizedError'
+              example: { error: UNAUTHORIZED, message: Invalid email or password }
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshAccessToken
+      security: []
+      summary: Exchange a refresh token for a new access token
+      description: |
+        Returns a new access token only. The refresh token is **not rotated**: the same refresh token
+        stays usable until it expires, is logged out, or the store is reset.
+
+        A refresh token whose signature has expired is removed from the server's list on first use.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: New access token issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessTokenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: |
+            The refresh token was rejected. Possible `message` values:
+            * `Refresh token not recognised`: never issued, logged out, cleared by a reset, or an access token was sent.
+            * `Refresh token invalid or expired`: the signature failed or the token expired.
+            * `Invalid token type`
+            * `User no longer exists`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnauthorizedError'
+              example: { error: UNAUTHORIZED, message: Refresh token not recognised }
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      security: []
+      summary: Revoke a refresh token
+      description: |
+        Revokes the refresh token. This is **idempotent**: it returns `204` even if the token is
+        unknown or already revoked.
+
+        Access tokens that were already issued stay valid until they expire, because they are stateless.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '204':
+          description: Refresh token revoked (or was already unknown). No body.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Return the claims of the presented access token
+      description: |
+        Returns the **decoded JWT claims**, not the stored user record. The user's ID is in `sub`,
+        not `id`. This is a different shape from `AuthTokens.user`.
+
+        This endpoint does not check the user store, so a token issued before `POST /test/reset` still
+        returns `200` here until it expires.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Token is valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ─── Products ─────────────────────────────────────────────────────────────────
+
+  /products:
+    get:
+      tags: [Products]
+      operationId: listProducts
+      security: []
+      summary: List products (paginated, filterable, sortable)
+      description: |
+        * Filters are combined with AND. `category` must match exactly (case-sensitive).
+          `minPrice`/`maxPrice` are inclusive bounds in cents.
+        * Results are ordered by `sort` and `order`. Products with equal sort keys have **no guaranteed
+          relative order**. All seeded products share one `createdAt`, so the default sort does not
+          give a deterministic order on seed data.
+        * Asking for a page past the end returns `200` with an empty `items` array.
+          `totalPages` is never less than `1`.
+        * Unknown query parameters are ignored.
+
+        **Conditional requests:** the response carries a strong `ETag`. Send it back in `If-None-Match`
+        to get `304 Not Modified` with no body, if the value still matches. Only a single exact ETag
+        value is compared. Lists of values and `*` are not supported.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/ProductLimit'
+        - name: category
+          in: query
+          description: Exact category match (case-sensitive). Seed categories are `electronics`, `clothing`, `books` and `home`.
+          schema:
+            type: string
+          example: electronics
+        - name: minPrice
+          in: query
+          description: Inclusive lower bound on `price`, in cents.
+          schema:
+            type: integer
+            minimum: 0
+        - name: maxPrice
+          in: query
+          description: Inclusive upper bound on `price`, in cents.
+          schema:
+            type: integer
+            minimum: 0
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [price, name, createdAt]
+            default: createdAt
+        - name: order
+          in: query
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: desc
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: A page of products.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductPage'
+        '304':
+          description: The `If-None-Match` value matches the current list. No body.
+        '422':
+          $ref: '#/components/responses/InvalidQuery'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+    post:
+      tags: [Products]
+      operationId: createProduct
+      summary: Create a product (admin)
+      description: Product names do not have to be unique.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductCreateRequest'
+            example:
+              name: Standing Desk Mat
+              description: Anti-fatigue mat, 90x50 cm
+              price: 6999
+              category: home
+              stock: 40
+      responses:
+        '201':
+          description: Product created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /products/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags: [Products]
+      operationId: getProduct
+      security: []
+      summary: Get one product
+      description: |
+        Supports conditional requests with `ETag` and `If-None-Match`, like `GET /products`.
+        The ETag changes whenever the product changes (that is, when `updatedAt` changes).
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: The product.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '304':
+          description: The `If-None-Match` value matches the current product. No body.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+    patch:
+      tags: [Products]
+      operationId: updateProduct
+      summary: Partially update a product (admin)
+      description: |
+        Merge-patch semantics: only the fields you send are changed. Every field is optional, and an
+        empty object `{}` is valid (it only bumps `updatedAt`).
+
+        Checks run in this order: authentication (`401`), role (`403`), body (`422`), and then
+        whether the product exists (`404`).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductUpdateRequest'
+            example: { price: 17999, stock: 45 }
+      responses:
+        '200':
+          description: The updated product.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+    delete:
+      tags: [Products]
+      operationId: deleteProduct
+      summary: Delete a product (admin)
+      description: |
+        Hard delete. Cart lines that point to the deleted product stay in the cart, and checking out
+        that cart later fails with `404`.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Product deleted. No body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ─── Cart ─────────────────────────────────────────────────────────────────────
+
+  /cart:
+    get:
+      tags: [Cart]
+      operationId: getCart
+      summary: Get the caller's cart
+      description: Always returns `200`. A user who has never added an item gets an empty cart.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The cart.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /cart/items:
+    post:
+      tags: [Cart]
+      operationId: addCartItem
+      summary: Add a product to the cart
+      description: |
+        If the product is already in the cart, `quantity` is **added** to the existing line, so the
+        cart never has two lines for the same product. This returns `201` in both cases.
+
+        Stock is checked against the line's **resulting** quantity. Adding to the cart does **not**
+        reserve stock.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddCartItemRequest'
+            example: { productId: prod-003, quantity: 2 }
+      responses:
+        '201':
+          description: The whole cart after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            Either the body failed validation (`details` lists the fields), or the resulting quantity is
+            more than the available stock (no `details`, message `Only <n> units available`).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RequestValidationError'
+                  - $ref: '#/components/schemas/BusinessRuleError'
+              examples:
+                stock:
+                  value: { error: VALIDATION_ERROR, message: Only 2 units available }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /cart/items/{productId}:
+    parameters:
+      - $ref: '#/components/parameters/CartProductId'
+    patch:
+      tags: [Cart]
+      operationId: updateCartItem
+      summary: Set the quantity of a cart line
+      description: |
+        Sets the quantity to an absolute value. It does not add to the current quantity.
+        To remove a line, use `DELETE`. A quantity of `0` is rejected.
+
+        `404` is returned if the product does not exist, the caller has no cart (`Cart is empty`),
+        or the product is not in the cart.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCartItemRequest'
+            example: { quantity: 3 }
+      responses:
+        '200':
+          description: The whole cart after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Either the body failed validation, or the quantity is more than the available stock.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RequestValidationError'
+                  - $ref: '#/components/schemas/BusinessRuleError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+    delete:
+      tags: [Cart]
+      operationId: removeCartItem
+      summary: Remove a line from the cart
+      description: |
+        Returns `200` with the remaining cart. This is not `204`, so the client can re-render the cart
+        without making a second request. Removing the last line leaves an empty cart.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The whole cart after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ─── Orders ───────────────────────────────────────────────────────────────────
+
+  /orders:
+    post:
+      tags: [Orders]
+      operationId: checkout
+      summary: Check out the cart (create an order)
+      description: |
+        Turns the caller's cart into an order in status `paid`, charges the payment provider, takes
+        the ordered quantities out of stock, and empties the cart.
+
+        ### Processing order
+        1. **Idempotency replay.** If `Idempotency-Key` matches an earlier *successful* checkout by
+           this user, the original order is returned straight away (see below).
+        2. The cart must be non-empty. Otherwise `422`, message `Cart is empty`.
+        3. Every product in the cart must still exist (`404`) and have enough stock
+           (`422 INSUFFICIENT_STOCK`). All lines are checked before anything changes.
+        4. The discount code, if one is given, is looked up without regard to case. An unknown code
+           gives `422`. A code that has hit its usage limit gives `422`. Otherwise the code's usage
+           count goes up by one **at this step**, before shipping and payment.
+        5. A shipping rate is fetched from the shipping provider. If the provider fails, the result is
+           `500 INTERNAL_SERVER_ERROR`.
+        6. Payment is charged. A decline gives `402 PAYMENT_FAILED`.
+        7. Stock is decremented, the order is stored, and the cart is cleared.
+
+        ### Idempotency
+        * Keys are scoped per user and have no expiry (they last until `POST /test/reset`).
+        * A key is stored only when an order is created (step 7). A key whose attempt failed can be
+          sent again, and the checkout runs again.
+        * A replay returns the original order with `200` and `Idempotent-Replayed: true`. It does not
+          charge again or change stock, and it **ignores the request body**.
+
+        ### Order lines
+        Order lines copy the product's `name` and `price` at checkout time. Later product edits do not
+        change existing orders.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        description: Optional. An empty or missing body means "no discount code". An empty string for `discountCode` is treated as no code.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckoutRequest'
+            example: { discountCode: save10 }
+      responses:
+        '200':
+          description: Idempotent replay. This is the order created by the first request that used this key.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '201':
+          description: Order created and paid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                id: ord-6f1c9a5e-2b1d-4c7e-9a43-0e5d8f2b7c11
+                userId: user-2d7e4b8a-91c3-4f0e-8b6a-5c3d2e1f0a9b
+                items:
+                  - { productId: prod-003, name: Wireless Mouse, price: 4999, quantity: 2 }
+                subtotal: 9998
+                discount: 1000
+                tax: 900
+                shippingRate: 599
+                total: 10497
+                discountCode: SAVE10
+                status: paid
+                paymentId: pay_3f9a1c7e5b2d4a6c8e0f1a2b
+                createdAt: '2026-11-24T08:30:00.000Z'
+                updatedAt: '2026-11-24T08:30:00.000Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: The payment provider declined the charge. No order is created, stock is unchanged, and the cart is kept.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentFailedError'
+              example: { error: PAYMENT_FAILED, message: Card declined (simulated) }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            One of the following:
+            * The body failed validation (`RequestValidationError`).
+            * A business rule failed with `VALIDATION_ERROR`: the cart is empty, the discount code is unknown, or the code has hit its usage limit (`BusinessRuleError`).
+            * A cart line asks for more units than are in stock (`InsufficientStockError`).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RequestValidationError'
+                  - $ref: '#/components/schemas/BusinessRuleError'
+                  - $ref: '#/components/schemas/InsufficientStockError'
+              examples:
+                emptyCart:
+                  value: { error: VALIDATION_ERROR, message: Cart is empty }
+                discountExhausted:
+                  value: { error: VALIDATION_ERROR, message: "Discount code 'MAXED' has reached its usage limit" }
+                insufficientStock:
+                  value:
+                    error: INSUFFICIENT_STOCK
+                    message: Insufficient stock for "Limited Edition Print"
+                    details: { productName: Limited Edition Print, available: 2, requested: 3 }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [Orders]
+      operationId: listOrders
+      summary: List orders
+      description: |
+        Customers see only their own orders. Admins see every order. Orders are sorted newest first
+        (`createdAt` descending).
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/OrderLimit'
+      responses:
+        '200':
+          description: A page of orders.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/InvalidQuery'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /orders/{id}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Orders]
+      operationId: getOrder
+      summary: Get one order
+      description: |
+        A customer asking for **another user's** order gets `404`, not `403`. This means the API never
+        confirms that an order ID exists to someone who cannot see it. Admins can read any order.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /orders/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      tags: [Orders]
+      operationId: cancelOrder
+      summary: Cancel an order
+      description: |
+        Only allowed from `paid`. The owner or an admin can cancel. Other customers get `404`, as in
+        `GET /orders/{id}`.
+
+        Cancelling only changes `status`. It does **not** put items back in stock, refund the payment,
+        or give back the discount-code use.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The cancelled order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The order's current status cannot move to `cancelled`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitionError'
+              example:
+                error: VALIDATION_ERROR
+                message: Cannot cancel order in 'shipped' status
+                details: { currentStatus: shipped, allowedTransitions: [delivered] }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /orders/{id}/status:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    patch:
+      tags: [Orders]
+      operationId: updateOrderStatus
+      summary: Advance an order's fulfilment status (admin)
+      description: |
+        Moves an order forward through fulfilment: `paid → shipped → delivered`. To cancel, use
+        `POST /orders/{id}/cancel` instead.
+
+        Checks run in this order: authentication (`401`), role (`403`), body (`422`), whether the
+        order exists (`404`), and then whether the transition is allowed (`422`).
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderStatusUpdateRequest'
+            example: { status: shipped }
+      responses:
+        '200':
+          description: The updated order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Either the body failed validation, or the transition is not allowed from the current status.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RequestValidationError'
+                  - $ref: '#/components/schemas/TransitionError'
+              examples:
+                illegalTransition:
+                  value:
+                    error: VALIDATION_ERROR
+                    message: Cannot transition from 'paid' to 'delivered'
+                    details: { currentStatus: paid, targetStatus: delivered, allowedTransitions: [shipped, cancelled] }
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ─── Test support ─────────────────────────────────────────────────────────────
+
+  /test/reset:
+    post:
+      tags: [Test]
+      operationId: resetStore
+      security: []
+      summary: Reset all state to the seed (test environments only)
+      description: |
+        Wipes every user, cart, order, refresh token, idempotency key and discount-code usage count,
+        and then loads the seed data again. This operation is **not mounted** when `NODE_ENV=production`
+        (the route returns `404`). It needs no authentication.
+
+        Things a reset does **not** do:
+        * It does not clear rate-limit counters.
+        * It does not invalidate access tokens that were already issued, because they are stateless.
+
+        This affects **all** callers. Calling it while tests run in parallel will break the other workers.
+
+        ### Seed
+        **Admin user:** `admin@store.test` / `Admin1234!`
+
+        **Discount codes**
+
+        | Code | % off | Max uses | Note |
+        |---|---|---|---|
+        | `SAVE10` | 10 | 1000 | |
+        | `SAVE20` | 20 | 100 | |
+        | `HALF` | 50 | 10 | |
+        | `MAXED` | 15 | 1 | Already used up. For testing the "limit reached" path. |
+
+        **Products:** `prod-001` to `prod-020`, in four categories:
+        * `electronics`: `prod-001` to `prod-008`
+        * `clothing`: `prod-009` to `prod-013`
+        * `books`: `prod-014` to `prod-017`
+        * `home`: `prod-018` to `prod-020`
+
+        `prod-020` (Limited Edition Print, 14999) has only **2** in stock, which makes it the natural
+        product for testing stock limits.
+      responses:
+        '200':
+          description: State reset.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetResponse'
+        '404':
+          description: Running with `NODE_ENV=production`, where this route does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFoundError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+# ═══════════════════════════════════════════════════════════════════════════════
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Send an **access** token from `/auth/register`, `/auth/login` or `/auth/refresh`.
+        Possible `401` messages: `Bearer token required`, `Access token required` (a refresh token was
+        sent instead), `Token expired`, and `Invalid token`.
+
+  parameters:
+    ProductId:
+      name: id
+      in: path
+      required: true
+      description: Product identifier.
+      schema:
+        type: string
+      example: prod-001
+    CartProductId:
+      name: productId
+      in: path
+      required: true
+      description: The product ID of the cart line. Cart lines are identified by product, not by a separate line ID.
+      schema:
+        type: string
+      example: prod-003
+    OrderId:
+      name: id
+      in: path
+      required: true
+      description: Order identifier.
+      schema:
+        type: string
+      example: ord-6f1c9a5e-2b1d-4c7e-9a43-0e5d8f2b7c11
+    Page:
+      name: page
+      in: query
+      description: 1-based page number.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    ProductLimit:
+      name: limit
+      in: query
+      description: Page size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 10
+    OrderLimit:
+      name: limit
+      in: query
+      description: Page size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 10
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: An `ETag` from an earlier response. If it matches exactly, the response is `304` with no body.
+      schema:
+        type: string
+      example: '"prod-001-2026-11-24T08:00:00.000Z"'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        A unique value chosen by the client, such as a UUID v4, that makes this checkout safe to retry.
+        Keys are scoped per user. An empty value is treated as no key.
+      schema:
+        type: string
+      example: 3b241101-e2bb-4255-8caf-4136c566a962
+
+  headers:
+    ETag:
+      description: An opaque, strong validator for the representation. Compare it exactly. Do not parse it.
+      schema:
+        type: string
+    IdempotentReplayed:
+      description: Present, with the value `true`, only when the response replays an earlier checkout.
+      schema:
+        type: string
+        const: 'true'
+    RetryAfter:
+      description: Seconds until the current rate-limit window resets.
+      schema:
+        type: integer
+        minimum: 0
+    RateLimitLimit:
+      description: The request quota for the current window.
+      schema:
+        type: integer
+    RateLimitRemaining:
+      description: Requests left in the current window.
+      schema:
+        type: integer
+        minimum: 0
+    RateLimitReset:
+      description: Seconds until the current window resets.
+      schema:
+        type: integer
+        minimum: 0
+
+  responses:
+    BadRequest:
+      description: The request body is not valid JSON.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BadRequestError'
+          example: { error: BAD_REQUEST, message: Invalid JSON body }
+    Unauthorized:
+      description: Missing, malformed, expired, or wrong-type bearer token.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/UnauthorizedError'
+          example: { error: UNAUTHORIZED, message: Bearer token required }
+    Forbidden:
+      description: Authenticated, but the role is not allowed to do this.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ForbiddenError'
+          example: { error: FORBIDDEN, message: 'Required role: admin' }
+    NotFound:
+      description: The resource does not exist, or the caller is not allowed to know that it exists.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/NotFoundError'
+          example: { error: NOT_FOUND, message: "Product 'prod-999' not found" }
+    RequestValidationFailed:
+      description: The request body failed schema validation. `details` maps each failing field to its error messages.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RequestValidationError'
+          example:
+            error: VALIDATION_ERROR
+            message: Request validation failed
+            details:
+              email: [Invalid email]
+              password: [String must contain at least 8 character(s)]
+    InvalidQuery:
+      description: Query parameters failed validation. `details` maps each failing parameter to its error messages.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RequestValidationError'
+          example:
+            error: VALIDATION_ERROR
+            message: Invalid query
+            details:
+              limit: [Number must be less than or equal to 100]
+    TooManyRequests:
+      description: The rate limit was exceeded.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        RateLimit-Limit:
+          $ref: '#/components/headers/RateLimitLimit'
+        RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimitRemaining'
+        RateLimit-Reset:
+          $ref: '#/components/headers/RateLimitReset'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RateLimitError'
+          example: { error: RATE_LIMIT_EXCEEDED, message: Too many authentication attempts }
+    InternalError:
+      description: An unexpected server failure, including the shipping provider being unavailable during checkout.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InternalServerError'
+          example: { error: INTERNAL_SERVER_ERROR, message: An unexpected error occurred }
+
+  schemas:
+    # ─── Primitives ───────────────────────────────────────────────────────────
+    Role:
+      type: string
+      enum: [customer, admin]
+    OrderStatus:
+      type: string
+      enum: [paid, shipped, delivered, cancelled]
+    Cents:
+      type: integer
+      minimum: 0
+      description: An amount in integer cents.
+    Timestamp:
+      type: string
+      format: date-time
+      description: ISO 8601 date-time, UTC.
+
+    # ─── Health & test ────────────────────────────────────────────────────────
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status, timestamp, env]
+      properties:
+        status:
+          type: string
+          const: ok
+        timestamp:
+          $ref: '#/components/schemas/Timestamp'
+        env:
+          type: string
+          enum: [development, test, production]
+    ResetResponse:
+      type: object
+      additionalProperties: false
+      required: [message, seeded]
+      properties:
+        message:
+          type: string
+        seeded:
+          type: object
+          additionalProperties: false
+          required: [admin, products, discountCodes]
+          properties:
+            admin:
+              type: string
+              format: email
+            products:
+              type: integer
+              minimum: 0
+            discountCodes:
+              type: array
+              items:
+                type: string
+
+    # ─── Auth ─────────────────────────────────────────────────────────────────
+    RegisterRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        role:
+          $ref: '#/components/schemas/Role'
+          default: customer
+          description: Test-environment affordance. See the operation description.
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 1
+    RefreshRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          type: string
+          minLength: 1
+    UserSummary:
+      type: object
+      description: The public view of a user. Only these three fields are returned. The stored password hash is not.
+      additionalProperties: false
+      required: [id, email, role]
+      properties:
+        id:
+          type: string
+          pattern: '^user-'
+          examples: [user-admin, user-2d7e4b8a-91c3-4f0e-8b6a-5c3d2e1f0a9b]
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/Role'
+    AuthTokens:
+      type: object
+      additionalProperties: false
+      required: [accessToken, refreshToken, user]
+      properties:
+        accessToken:
+          $ref: '#/components/schemas/Jwt'
+        refreshToken:
+          $ref: '#/components/schemas/Jwt'
+        user:
+          $ref: '#/components/schemas/UserSummary'
+    AccessTokenResponse:
+      type: object
+      additionalProperties: false
+      required: [accessToken]
+      properties:
+        accessToken:
+          $ref: '#/components/schemas/Jwt'
+    Jwt:
+      type: string
+      description: A compact-serialised JWT (three base64url segments).
+      pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+    AccessTokenClaims:
+      type: object
+      additionalProperties: false
+      required: [sub, email, role, type, iat, exp]
+      properties:
+        sub:
+          type: string
+          description: The user ID.
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/Role'
+        type:
+          type: string
+          const: access
+        iat:
+          type: integer
+          description: Issued-at time, in seconds since the epoch.
+        exp:
+          type: integer
+          description: Expiry time, in seconds since the epoch. With default config, `exp − iat = 900`.
+    MeResponse:
+      type: object
+      additionalProperties: false
+      required: [user]
+      properties:
+        user:
+          $ref: '#/components/schemas/AccessTokenClaims'
+
+    # ─── Products ─────────────────────────────────────────────────────────────
+    Product:
+      type: object
+      additionalProperties: false
+      required: [id, name, description, price, category, stock, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          pattern: '^prod-'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+        price:
+          type: integer
+          minimum: 1
+          description: Unit price in cents.
+        category:
+          type: string
+          minLength: 1
+        stock:
+          type: integer
+          description: Units available. Checkout subtracts the ordered quantities.
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+      example:
+        id: prod-001
+        name: Wireless Headphones Pro
+        description: Premium noise-cancelling headphones, 30h battery
+        price: 19999
+        category: electronics
+        stock: 50
+        createdAt: '2026-11-24T08:00:00.000Z'
+        updatedAt: '2026-11-24T08:00:00.000Z'
+    ProductCreateRequest:
+      type: object
+      required: [name, description, price, category, stock]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+        price:
+          type: integer
+          minimum: 1
+          description: Unit price in cents. Must be a JSON integer. Strings such as `"100"` are rejected.
+        category:
+          type: string
+          minLength: 1
+        stock:
+          type: integer
+          minimum: 0
+    ProductUpdateRequest:
+      type: object
+      description: Any subset of the fields in `ProductCreateRequest`, with the same rules.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          minLength: 1
+        price:
+          type: integer
+          minimum: 1
+        category:
+          type: string
+          minLength: 1
+        stock:
+          type: integer
+          minimum: 0
+    ProductPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, limit, total, totalPages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        page:
+          type: integer
+          minimum: 1
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        total:
+          type: integer
+          minimum: 0
+          description: The number of products that match the filters, across all pages.
+        totalPages:
+          type: integer
+          minimum: 1
+
+    # ─── Cart ─────────────────────────────────────────────────────────────────
+    CartItem:
+      type: object
+      additionalProperties: false
+      required: [productId, quantity]
+      properties:
+        productId:
+          type: string
+        quantity:
+          type: integer
+          minimum: 1
+    Cart:
+      type: object
+      additionalProperties: false
+      required: [userId, items, updatedAt]
+      properties:
+        userId:
+          type: string
+        items:
+          type: array
+          description: At most one line per `productId`.
+          items:
+            $ref: '#/components/schemas/CartItem'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    AddCartItemRequest:
+      type: object
+      required: [productId, quantity]
+      properties:
+        productId:
+          type: string
+          minLength: 1
+        quantity:
+          type: integer
+          minimum: 1
+    UpdateCartItemRequest:
+      type: object
+      required: [quantity]
+      properties:
+        quantity:
+          type: integer
+          minimum: 1
+
+    # ─── Orders ───────────────────────────────────────────────────────────────
+    CheckoutRequest:
+      type: object
+      properties:
+        discountCode:
+          type: string
+          description: Matched without regard to case, and stored in upper case on the order.
+    OrderItem:
+      type: object
+      additionalProperties: false
+      required: [productId, name, price, quantity]
+      properties:
+        productId:
+          type: string
+        name:
+          type: string
+          description: The product name at checkout time.
+        price:
+          type: integer
+          minimum: 1
+          description: The unit price in cents at checkout time.
+        quantity:
+          type: integer
+          minimum: 1
+    Order:
+      type: object
+      additionalProperties: false
+      required: [id, userId, items, subtotal, discount, tax, shippingRate, total, status, paymentId, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          pattern: '^ord-'
+        userId:
+          type: string
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/OrderItem'
+        subtotal:
+          $ref: '#/components/schemas/Cents'
+        discount:
+          $ref: '#/components/schemas/Cents'
+        tax:
+          $ref: '#/components/schemas/Cents'
+        shippingRate:
+          $ref: '#/components/schemas/Cents'
+        total:
+          $ref: '#/components/schemas/Cents'
+        discountCode:
+          type: string
+          description: Present only when a discount was applied. Always upper case.
+          pattern: '^[A-Z0-9]+$'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        paymentId:
+          type: string
+          pattern: '^pay_[0-9a-f]{24}$'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    OrderPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, limit, total, totalPages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        page:
+          type: integer
+          minimum: 1
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+        total:
+          type: integer
+          minimum: 0
+        totalPages:
+          type: integer
+          minimum: 1
+    OrderStatusUpdateRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [shipped, delivered]
+
+    # ─── Errors ───────────────────────────────────────────────────────────────
+    FieldErrors:
+      type: object
+      description: Maps each failing field name to one or more error messages. It can be empty when the body is not a JSON object at all.
+      additionalProperties:
+        type: array
+        minItems: 1
+        items:
+          type: string
+    BadRequestError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: BAD_REQUEST }
+        message: { type: string }
+    UnauthorizedError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: UNAUTHORIZED }
+        message: { type: string }
+    PaymentFailedError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: PAYMENT_FAILED }
+        message: { type: string }
+    ForbiddenError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: FORBIDDEN }
+        message: { type: string }
+    NotFoundError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: NOT_FOUND }
+        message: { type: string }
+    ConflictError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: CONFLICT }
+        message: { type: string }
+    RequestValidationError:
+      type: object
+      description: The request body or query failed schema validation.
+      additionalProperties: false
+      required: [error, message, details]
+      properties:
+        error: { type: string, const: VALIDATION_ERROR }
+        message:
+          type: string
+          enum: [Request validation failed, Invalid query]
+        details:
+          $ref: '#/components/schemas/FieldErrors'
+    BusinessRuleError:
+      type: object
+      description: The request was valid, but a business rule rejected it. There is no `details`.
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: VALIDATION_ERROR }
+        message: { type: string }
+    TransitionError:
+      type: object
+      description: The order state machine rejected the requested transition.
+      additionalProperties: false
+      required: [error, message, details]
+      properties:
+        error: { type: string, const: VALIDATION_ERROR }
+        message:
+          type: string
+          pattern: '^Cannot '
+          examples: ["Cannot cancel order in 'shipped' status", "Cannot transition from 'paid' to 'delivered'"]
+        details:
+          type: object
+          additionalProperties: false
+          required: [currentStatus, allowedTransitions]
+          properties:
+            currentStatus:
+              $ref: '#/components/schemas/OrderStatus'
+            targetStatus:
+              type: string
+              enum: [shipped, delivered]
+              description: Present for `PATCH /orders/{id}/status`, absent for cancel.
+            allowedTransitions:
+              type: array
+              items:
+                $ref: '#/components/schemas/OrderStatus'
+    InsufficientStockError:
+      type: object
+      additionalProperties: false
+      required: [error, message, details]
+      properties:
+        error: { type: string, const: INSUFFICIENT_STOCK }
+        message: { type: string }
+        details:
+          type: object
+          additionalProperties: false
+          required: [productName, available, requested]
+          properties:
+            productName: { type: string }
+            available: { type: integer, minimum: 0 }
+            requested: { type: integer, minimum: 1 }
+    RateLimitError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: RATE_LIMIT_EXCEEDED }
+        message: { type: string }
+    InternalServerError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, const: INTERNAL_SERVER_ERROR }
+        message: { type: string }
