@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Playwright output
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Local environment and secrets
+.env
+.env.*
+
+# Editor / OS / tool files
+.idea/
+.vscode/
+.zencoder/
+.DS_Store
+*.log

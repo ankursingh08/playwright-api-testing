@@ -1,0 +1,29 @@
+{
+  "name": "playwright-api-mastery",
+  "version": "0.0.0",
+  "private": true,
+  "description": "API testing mastery with Playwright + TypeScript — e-commerce orders domain",
+  "scripts": {
+    "test": "playwright test",
+    "test:ui": "playwright test --ui",
+    "test:report": "playwright show-report",
+    "api:install": "cd apps/api && npm install",
+    "api:dev": "cd apps/api && npm run dev",
+    "api:build": "cd apps/api && npm run build",
+    "api:start": "cd apps/api && npm run start:ci",
+    "docs": "tsx scripts/serve-docs.ts",
+    "spec:lint": "redocly lint apps/api/openapi/openapi.yaml"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.41.0",
+    "@redocly/cli": "^2.82.0",
+    "@types/node": "^22.20.5",
+    "swagger-ui-dist": "^5.36.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.3.3",
+    "yaml": "^2.9.1"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

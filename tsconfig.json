@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "commonjs",
+    "lib": ["ES2022"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+
+    // Path aliases — we'll add to these as we build each layer
+    // Layer 5: @services/* for service objects
+    // Layer 6: @schemas/* for AJV JSON schemas
+    // Layer 8: @factories/* for data factories
+    "baseUrl": ".",
+    "paths": {
+      "@fixtures/*": ["src/fixtures/*"],
+      "@services/*": ["src/services/*"],
+      "@schemas/*":  ["src/schemas/*"],
+      "@factories/*": ["src/factories/*"],
+      "@utils/*":    ["src/utils/*"],
+      "@types-test/*": ["src/types/*"]
+    }
+  },
+  "include": ["src/**/*", "scripts/**/*", "playwright.config.ts"],
+  "exclude": ["node_modules", "apps"]
+}
